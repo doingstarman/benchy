@@ -126,7 +126,7 @@ function AgentRow({ target, runs, onEdit, onRuns, onToggle, onDuplicate, onDelet
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <button onClick={onEdit} style={{ all: 'unset', cursor: 'pointer', fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-base)', color: 'var(--text-bright)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{target.name}</button>
           <span style={{ fontSize: 'var(--fs-xs)', textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--text-muted)', border: '0.5px solid var(--border)', borderRadius: 'var(--radius-sm)', padding: '0 5px' }}>
-            {cfg.transport === 'command' ? t('agents.transportCommand') : t('agents.transportHttp')}
+            {cfg.transport === 'command' ? t('agents.transportCommand') : cfg.transport === 'webhook' ? t('agents.transportWebhook') : t('agents.transportHttp')}
           </span>
         </div>
         <div style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{where || '—'}</div>
@@ -169,11 +169,11 @@ function AgentDrawer({ target, onClose, onSaved, onDuplicate, onDelete }: {
   const { t } = useT()
   const cfg = target ? asAgent(target) : null
   const [name, setName] = useState(target?.name ?? '')
-  const [transport, setTransport] = useState<'command' | 'http'>(cfg?.transport ?? 'command')
+  const [transport, setTransport] = useState<'command' | 'http' | 'webhook'>(cfg?.transport ?? 'command')
   const [command, setCommand] = useState(cfg?.command ?? '')
   const [cwd, setCwd] = useState(cfg?.cwd ?? '')
   const [url, setUrl] = useState(cfg?.url ?? '')
-  const [authHeader, setAuthHeader] = useState(cfg?.authHeader ?? 'Authorization')
+  const [authHeader, setAuthHeader] = useState(cfg?.authHeader ?? '')
   const [httpToken, setHttpToken] = useState('')
   const [envRows, setEnvRows] = useState<EnvRow[]>(() => {
     const rows: EnvRow[] = []
@@ -184,6 +184,7 @@ function AgentDrawer({ target, onClose, onSaved, onDuplicate, onDelete }: {
   const [timeoutMs, setTimeoutMs] = useState(cfg?.timeoutMs ?? 120_000)
   const [maxSteps, setMaxSteps] = useState(cfg?.maxSteps ?? 40)
   const [maxCostUsd, setMaxCostUsd] = useState<string>(cfg?.maxCostUsd != null ? String(cfg.maxCostUsd) : '')
+  const [retryIdempotent, setRetryIdempotent] = useState(cfg?.retryIdempotent ?? false)
   const [retries, setRetries] = useState(cfg?.retries ?? 0)
   const [enabled, setEnabled] = useState(target?.enabled ?? true)
   const [tags, setTags] = useState<string[]>(target?.tags ?? [])
@@ -196,7 +197,7 @@ function AgentDrawer({ target, onClose, onSaved, onDuplicate, onDelete }: {
   const [verify, setVerify] = useState<HandshakeResult | null>(null)
 
   const buildConfig = (): AgentConfigUpsert => {
-    const base = { timeoutMs, maxSteps, retries, ...(maxCostUsd.trim() ? { maxCostUsd: Number(maxCostUsd) } : {}) }
+    const base = { timeoutMs, maxSteps, retries, retryIdempotent, ...(cfg?.maxTokens != null ? { maxTokens: cfg.maxTokens } : {}), ...(cfg?.maxOutputBytes != null ? { maxOutputBytes: cfg.maxOutputBytes } : {}), ...(maxCostUsd.trim() ? { maxCostUsd: Number(maxCostUsd) } : {}) }
     if (transport === 'command') {
       const env: Record<string, string> = {}
       const secrets: Record<string, string> = {}
@@ -217,7 +218,7 @@ function AgentDrawer({ target, onClose, onSaved, onDuplicate, onDelete }: {
       secretRefs.push(nm)
       if (httpToken) secrets[nm] = httpToken
     }
-    return { transport: 'http', url: url.trim(), authHeader: authHeader.trim() || 'Authorization', secretRefs, secrets, ...base }
+    return { transport, url: url.trim(), ...(authHeader.trim() ? { authHeader: authHeader.trim() } : {}), secretRefs, secrets, ...base }
   }
 
   async function save(): Promise<string | null> {
@@ -266,7 +267,7 @@ function AgentDrawer({ target, onClose, onSaved, onDuplicate, onDelete }: {
 
           <Section label={t('agents.transport')}>
             <Segmented value={transport}
-              options={[{ value: 'command' as const, label: t('agents.transportCommand') }, { value: 'http' as const, label: t('agents.transportHttp') }]}
+              options={[{ value: 'command' as const, label: t('agents.transportCommand') }, { value: 'http' as const, label: t('agents.transportHttp') }, { value: 'webhook' as const, label: t('agents.transportWebhook') }]}
               onChange={setTransport} />
             {transport === 'command' ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -278,7 +279,7 @@ function AgentDrawer({ target, onClose, onSaved, onDuplicate, onDelete }: {
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 <Field label={t('agents.url')}><Input value={url} onChange={e => setUrl(e.target.value)} placeholder="https://openclaw.local/run" /></Field>
                 <div style={{ display: 'flex', gap: 12 }}>
-                  <div style={{ width: 200 }}><Field label={t('agents.authHeader')}><Input value={authHeader} onChange={e => setAuthHeader(e.target.value)} /></Field></div>
+                  <div style={{ width: 200 }}><Field label={t('agents.authHeader')}><Input value={authHeader} placeholder={transport === 'webhook' ? 'X-Webhook-Secret' : 'Authorization'} onChange={e => setAuthHeader(e.target.value)} /></Field></div>
                   <div style={{ flex: 1 }}><Field label={t('agents.secret')}><Input value={httpToken} onChange={e => setHttpToken(e.target.value)} placeholder={cfg?.secretRefs?.length ? '••••  ' + t('agents.replaceHint') : 'Bearer …'} /></Field></div>
                 </div>
                 <div style={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>{t('agents.secretStored')}</div>
@@ -295,6 +296,10 @@ function AgentDrawer({ target, onClose, onSaved, onDuplicate, onDelete }: {
                 <input value={maxCostUsd} onChange={e => setMaxCostUsd(e.target.value)} placeholder="—" style={{ ...selectStyle, width: 74, textAlign: 'right' }} />
                 <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>USD</span>
               </div>
+              <label>
+                <input type="checkbox" checked={retryIdempotent} onChange={event => setRetryIdempotent(event.target.checked)} />
+                {t('agents.retryIdempotent')}
+              </label>
               <NumField label={t('agents.retries')} unit={t('agents.retriesUnit')} value={retries} onChange={setRetries} />
             </div>
           </Section>

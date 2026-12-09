@@ -1,5 +1,5 @@
 import { getDb } from './db/index.js'
-import type { TraceStep } from './adapters/base.js'
+import type { CostSource, TraceErrorScope, TraceStep } from './adapters/base.js'
 import type { TraceStepRow } from './types.js'
 
 // Persist a result's full trajectory. Called once with the ordered steps captured
@@ -16,8 +16,8 @@ export function insertTraceSteps(resultId: string, steps: TraceStep[]): void {
   const gid = (id: string) => `${resultId}:${id}`
   const stmt = db.prepare(
     `INSERT INTO trace_steps
-      (id, result_id, step_index, parent_id, kind, name, ms, input_tokens, output_tokens, cost, payload, payload_truncated, is_error, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, result_id, step_index, parent_id, kind, name, ms, input_tokens, output_tokens, cost, payload, payload_truncated, is_error, created_at, cost_source, error_scope)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
   db.transaction(() => {
     steps.forEach((s, i) => {
@@ -25,7 +25,7 @@ export function insertTraceSteps(resultId: string, steps: TraceStep[]): void {
         gid(s.id), resultId, i, s.parentId != null ? gid(s.parentId) : null,
         s.kind, s.name, s.ms,
         s.inputTokens, s.outputTokens, s.cost, s.payload,
-        s.payloadTruncated ? 1 : 0, s.isError ? 1 : 0, now,
+        s.payloadTruncated ? 1 : 0, s.isError ? 1 : 0, now, s.costSource ?? null, s.errorScope ?? null,
       )
     })
   })()
@@ -35,6 +35,7 @@ interface Row {
   id: string; parent_id: string | null; kind: string; name: string | null; ms: number | null
   input_tokens: number | null; output_tokens: number | null; cost: number | null
   payload: string | null; payload_truncated: number; is_error: number
+  cost_source: CostSource | null; error_scope: TraceErrorScope | null
 }
 
 // Read a result's trajectory back in emission order, deriving each node's render
@@ -42,7 +43,7 @@ interface Row {
 // suffices).
 export function readTrace(resultId: string): TraceStepRow[] {
   const rows = getDb().prepare(
-    `SELECT id, parent_id, kind, name, ms, input_tokens, output_tokens, cost, payload, payload_truncated, is_error
+    `SELECT id, parent_id, kind, name, ms, input_tokens, output_tokens, cost, payload, payload_truncated, is_error, cost_source, error_scope
        FROM trace_steps WHERE result_id = ? ORDER BY step_index`,
   ).all(resultId) as Row[]
 
@@ -60,6 +61,8 @@ export function readTrace(resultId: string): TraceStepRow[] {
       inputTokens: r.input_tokens,
       outputTokens: r.output_tokens,
       cost: r.cost,
+      ...(r.cost_source ? { costSource: r.cost_source } : {}),
+      ...(r.error_scope ? { errorScope: r.error_scope } : {}),
       payload: r.payload,
       payloadTruncated: r.payload_truncated === 1,
       isError: r.is_error === 1,
@@ -77,17 +80,20 @@ export interface TraceAggregate {
 }
 
 export function traceAggregate(resultId: string): TraceAggregate | null {
-  const rows = getDb().prepare(
-    'SELECT kind, cost, is_error FROM trace_steps WHERE result_id = ?',
-  ).all(resultId) as { kind: string; cost: number | null; is_error: number }[]
-  if (rows.length === 0) return null
-  let toolCalls = 0, toolErrors = 0, cost = 0, sawCost = false
-  for (const r of rows) {
-    if (r.kind === 'tool') {
-      toolCalls++
-      if (r.is_error === 1) toolErrors++
-    }
-    if (r.cost != null) { cost += r.cost; sawCost = true }
+  const db = getDb()
+  const rows = db.prepare(
+    'SELECT id, parent_id, kind, cost, is_error, error_scope FROM trace_steps WHERE result_id = ?',
+  ).all(resultId) as Pick<Row, 'id' | 'parent_id' | 'kind' | 'cost' | 'is_error' | 'error_scope'>[]
+  const saved = db.prepare('SELECT execution FROM results WHERE id = ?').get(resultId) as { execution: string | null } | undefined
+  if (rows.length === 0 && !saved?.execution) return null
+  const tools = new Map(rows.filter(row => row.kind === 'tool').map(row => [row.id, row.is_error === 1]))
+  for (const row of rows) {
+    if (row.error_scope !== 'tool') continue
+    tools.set(row.parent_id && tools.has(row.parent_id) ? row.parent_id : row.id, true)
   }
-  return { steps: rows.length, toolCalls, toolErrors, agentCost: sawCost ? cost : null }
+  const legacyCosts = rows.flatMap(row => row.cost == null ? [] : [row.cost])
+  const agentCost = saved?.execution
+    ? (JSON.parse(saved.execution) as import('./agentRun.js').ExecutionRecord).cost.usd
+    : legacyCosts.length ? legacyCosts.reduce((total, value) => total + value, 0) : null
+  return { steps: rows.length, toolCalls: tools.size, toolErrors: [...tools.values()].filter(Boolean).length, agentCost }
 }

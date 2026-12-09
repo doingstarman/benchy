@@ -6,7 +6,7 @@ import { resolvePricing, computeCost } from '../pricing.js'
 // A read-only overview of the whole install: totals, recent runs, a participant
 // leaderboard, and 14-day activity. Everything is derived at read time from runs /
 // results / trace_steps — no new storage. Cost mirrors the metrics resolver: model
-// results = tokens × pricing; agent/pipeline results = summed trace-step cost.
+// results = tokens × pricing; agent/pipeline results use persisted execution rollups when available.
 export async function registerDashboardRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/dashboard', async () => {
     const db = getDb()
@@ -29,10 +29,13 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
     ).all() as { provider_id: string; model: string; results: number; in_tok: number; out_tok: number; avg_score: number | null }[]
 
     const traceRows = db.prepare(
-      `SELECT r.provider_id AS pid, r.model AS model, COALESCE(SUM(ts.cost),0) AS cost
-       FROM trace_steps ts JOIN results r ON r.id = ts.result_id
-       GROUP BY r.provider_id, r.model`,
-    ).all() as { pid: string; model: string; cost: number }[]
+      `SELECT provider_id AS pid, model, SUM(
+         CASE WHEN execution IS NULL THEN (SELECT SUM(cost) FROM trace_steps WHERE result_id = results.id)
+              ELSE json_extract(execution, '$.cost.usd') END
+       ) AS cost
+       FROM results WHERE provider_id IN ('agent', 'pipeline')
+       GROUP BY provider_id, model`,
+    ).all() as { pid: string; model: string; cost: number | null }[]
     const traceCost = new Map(traceRows.map(x => [`${x.pid}:${x.model}`, x.cost]))
     const nameById = new Map((db.prepare('SELECT id, name FROM targets').all() as { id: string; name: string }[]).map(t => [t.id, t.name]))
 

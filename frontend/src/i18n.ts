@@ -757,6 +757,8 @@ export const DICT: Record<string, Entry> = {
   'agents.transport': { en: 'transport', ru: 'транспорт' },
   'agents.transportCommand': { en: 'LOCAL COMMAND', ru: 'ЛОКАЛЬНАЯ КОМАНДА' },
   'agents.transportHttp': { en: 'HTTP ENDPOINT', ru: 'HTTP-ЭНДПОИНТ' },
+  'agents.transportWebhook': { en: 'Webhook', ru: 'Вебхук' },
+  'agents.retryIdempotent': { en: 'Retry is safe for this agent', ru: 'Повторный запуск агента безопасен' },
   'agents.command': { en: 'command', ru: 'команда' },
   'agents.cwd': { en: 'working directory', ru: 'рабочая директория' },
   'agents.url': { en: 'url', ru: 'url' },

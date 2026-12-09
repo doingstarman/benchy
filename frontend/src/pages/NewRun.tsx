@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { providersApi, benchmarkApi, runsApi, uploadsApi, toolsApi, skillsApi, mcpApi, settingsApi, targetsApi } from '../api'
 import { TraceView } from '../components/TraceView'
@@ -45,6 +45,7 @@ interface UIResult {
   error?: string
   // Agent participants only: the trajectory, accumulated live from cell_step.
   steps?: TraceStepRow[]
+  reportedCost?: number | null
 }
 
 interface Turn {
@@ -207,8 +208,7 @@ function MetricsStrip({ result: r, isFastest, cost, isAgent = false }: { result:
   // and the trajectory cost the agent reported (never derived from a price table).
   const steps = r.steps ?? []
   const toolSteps = steps.filter(s => s.kind === 'tool')
-  let agentCost: number | null = null
-  for (const s of steps) if (s.cost != null) agentCost = (agentCost ?? 0) + s.cost
+  const agentCost = r.reportedCost ?? null
 
   const headline = isAgent
     ? [
@@ -843,6 +843,15 @@ function BatchPromptRow({ index, value, selection, artifacts, onChange, onSelect
   onChange: (value: string) => void; onSelectionChange: (selection: PromptSelections) => void; onRemove?: () => void
 }) {
   const ref = useRef<HTMLTextAreaElement>(null)
+  const pendingCaret = useRef<number | null>(null)
+  useLayoutEffect(() => {
+    const caret = pendingCaret.current
+    if (caret === null) return
+    pendingCaret.current = null
+    ref.current?.focus()
+    ref.current?.setSelectionRange(caret, caret)
+  }, [value])
+
   const [menu, setMenu] = useState<{ start: number; end: number; query: string } | null>(null)
   const [active, setActive] = useState(0)
   const matches = menu ? artifacts.filter(a => a.name.toLowerCase().includes(menu.query.toLowerCase())) : []
@@ -860,9 +869,8 @@ function BatchPromptRow({ index, value, selection, artifacts, onChange, onSelect
     if (item.disabled) return
     toggle(item.kind, item.id)
     if (menu && menu.start >= 0) {
+      pendingCaret.current = menu.start
       onChange(value.slice(0, menu.start) + value.slice(menu.end))
-      const caret = menu.start
-      requestAnimationFrame(() => { ref.current?.focus(); ref.current?.setSelectionRange(caret, caret) })
     }
     setMenu(null)
   }
@@ -1732,6 +1740,7 @@ export function NewRun() {
             id: `restored:${ci}`, name: a.name, args: a.args, result: a.result, isError: a.isError, ms: a.ms,
           })),
           status: (res.error ? 'error' : 'done') as UIResult['status'],
+          reportedCost: res.execution?.cost.usd,
           ...(res.error ? { error: res.error } : {}),
         }])),
       }))
@@ -1934,18 +1943,26 @@ export function NewRun() {
         toolCalls: r.toolCalls.map(c => c.id === id ? { ...c, result: content, isError, ms } : c),
       })))
 
-    on<{ ttfs: number; totalTime: number; reasoningMs: number | null; usage: { inputTokens: number; outputTokens: number; reasoningTokens?: number } }>(
+    on<{ ttfs: number; totalTime: number; reasoningMs: number | null;
+      usage: { inputTokens: number | null; outputTokens: number | null; reasoningTokens?: number | null }
+      agentCost?: number | null; text?: string; reasoning?: string }>(
       'cell_done',
-      ({ promptIndex, model, ttfs, totalTime, reasoningMs, usage }) =>
+      ({ promptIndex, model, ttfs, totalTime, reasoningMs, usage, agentCost, text, reasoning }) =>
         updateTurnResult(indexOf(promptIndex), model, r => ({
-          ...r, status: 'done', ttfs, totalTime, reasoningMs,
+          ...r, status: 'done', ttfs, totalTime, reasoningMs, reportedCost: agentCost,
+          ...(text !== undefined ? { text, reasoning: reasoning ?? '' } : {}),
           inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
           reasoningTokens: usage.reasoningTokens ?? null,
         })),
     )
 
-    on<{ error: string }>('cell_error', ({ promptIndex, model, error: msg }) =>
-      updateTurnResult(indexOf(promptIndex), model, r => ({ ...r, status: 'error', error: msg })))
+    on<{ error: string; execution?: { cost: { usd: number | null } }; text?: string; reasoning?: string }>(
+      'cell_error', ({ promptIndex, model, error: msg, execution, text, reasoning }) =>
+        updateTurnResult(indexOf(promptIndex), model, r => ({
+          ...r, status: 'error', error: msg, reportedCost: execution?.cost.usd,
+          ...(text !== undefined ? { text, reasoning: reasoning ?? '' } : {}),
+        })),
+    )
   }
 
   function wireSSE(es: EventSource) {

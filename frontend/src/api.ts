@@ -425,8 +425,8 @@ export type SSEEvent =
   | { event: 'cell_reasoning'; runId: string; promptIndex: number; model: string; text: string }
   | { event: 'cell_tool_call'; runId: string; promptIndex: number; model: string; id: string; name: string; args: unknown }
   | { event: 'cell_tool_result'; runId: string; promptIndex: number; model: string; id: string; name: string; content: string; isError: boolean; ms: number }
-  | { event: 'cell_done'; runId: string; promptIndex: number; model: string; ttfs: number | null; totalTime: number; reasoningMs: number | null; toolCalls: number; usage: { inputTokens: number; outputTokens: number; reasoningTokens?: number } }
-  | { event: 'cell_error'; runId: string; promptIndex: number; model: string; error: string }
+  | { event: 'cell_done'; runId: string; promptIndex: number; model: string; ttfs: number | null; totalTime: number; reasoningMs: number | null; toolCalls: number; usage: { inputTokens: number | null; outputTokens: number | null; reasoningTokens?: number | null }; text?: string; reasoning?: string }
+  | { event: 'cell_error'; runId: string; promptIndex: number; model: string; error: string; text?: string; reasoning?: string }
   | { event: 'run_done'; runId: string }
 
 export function useSSE(runId: string | null, onEvent: (e: SSEEvent) => void) {

@@ -25,6 +25,8 @@ function data<T>(r: ApiResult): T { return r.body.data as T }
 // Emits one token, then sleeps far longer than the test waits — so a run that
 // finishes quickly proves the stop actually killed it, not that it ended on its own.
 const SLOW = `
+const { existsSync } = await import('node:fs')
+while (!existsSync(process.argv[2])) await new Promise(resolve => setTimeout(resolve, 5))
 const w = o => process.stdout.write(JSON.stringify(o) + '\\n')
 w({ type: 'token', text: 'partial' })
 setTimeout(() => { w({ type: 'done', usage: { inputTokens: 1, outputTokens: 1 } }) }, 8000)
@@ -62,16 +64,25 @@ describe('stop in-flight generation', () => {
   it('stops a running participant: the run settles fast and the partial answer survives without error', async () => {
     const p = join(tempDir, 'slow.mjs')
     writeFileSync(p, SLOW)
+    const ready = join(tempDir, 'stream-ready')
     const agent = data<Target>(await req('POST', '/api/targets', {
-      kind: 'agent', name: 'slow', config: { transport: 'command', command: `node ${p}`, timeoutMs: 30000, maxSteps: 40, retries: 0 },
+      kind: 'agent', name: 'slow', config: { transport: 'command', command: `node ${p} ${ready}`, timeoutMs: 30000, maxSteps: 40, retries: 0 },
     }))
     const { runId } = data<{ runId: string }>(await req('POST', '/api/benchmark', { prompts: ['hi'], models: [agent.id] }))
 
-    // Wait for the cell to actually start streaming (a result row exists).
-    for (let i = 0; i < 100; i++) {
-      const run = data<{ results: { id: string }[] }>(await req('GET', `/api/runs/${runId}`))
-      if (run.results.length > 0) break
-      await new Promise(r => setTimeout(r, 30))
+    const response = await fetch(`${base}/api/benchmark/stream/${runId}`, { signal: AbortSignal.timeout(3000) })
+    const reader = response.body!.getReader()
+    writeFileSync(ready, '')
+    try {
+      let events = ''
+      const decoder = new TextDecoder()
+      while (!events.includes('"text":"partial"')) {
+        const chunk = await reader.read()
+        if (chunk.done) throw new Error('SSE closed before the first answer token')
+        events += decoder.decode(chunk.value, { stream: true })
+      }
+    } finally {
+      await reader.cancel()
     }
     const stopped = data<{ stopped: number }>(await req('POST', `/api/benchmark/${encodeURIComponent(runId)}/stop`, {}))
     expect(stopped.stopped).toBeGreaterThanOrEqual(1)

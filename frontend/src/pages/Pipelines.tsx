@@ -151,11 +151,11 @@ function PipelineDrawer({ target, targets, onClose, onSaved, onDelete }: {
   const [mode, setMode] = useState<'internal' | 'external'>(cfg?.mode ?? 'internal')
   const [nodes, setNodes] = useState<NodeRow[]>(() => (cfg?.nodes ?? []).map(n => ({ id: n.id, ref: n.ref, label: n.label ?? '' })))
   const [edges, setEdges] = useState<PipelineEdge[]>(() => (cfg?.edges ?? []).map(e => ({ from: e.from, to: e.to, ...(e.when ? { when: e.when } : {}) })))
-  const [transport, setTransport] = useState<'command' | 'http'>(cfg?.transport ?? 'command')
+  const [transport, setTransport] = useState<'command' | 'http' | 'webhook'>(cfg?.transport ?? 'command')
   const [command, setCommand] = useState(cfg?.command ?? '')
   const [cwd, setCwd] = useState(cfg?.cwd ?? '')
   const [url, setUrl] = useState(cfg?.url ?? '')
-  const [authHeader, setAuthHeader] = useState(cfg?.authHeader ?? 'Authorization')
+  const [authHeader, setAuthHeader] = useState(cfg?.authHeader ?? '')
   const [httpToken, setHttpToken] = useState('')
   const [maxDepth, setMaxDepth] = useState(cfg?.maxDepth ?? 3)
   const [maxNodes, setMaxNodes] = useState(cfg?.maxNodes ?? 32)
@@ -182,19 +182,19 @@ function PipelineDrawer({ target, targets, onClose, onSaved, onDelete }: {
   const addEdge = () => setEdges([...edges, { from: '', to: nodes[0]?.id ?? '' }])
 
   function buildConfig(): PipelineConfigUpsert {
-    const base = { maxDepth, maxNodes, timeoutMs, ...(maxCostUsd.trim() ? { maxCostUsd: Number(maxCostUsd) } : {}) }
+    const base = { maxDepth, maxNodes, timeoutMs, ...(cfg?.maxTokens != null ? { maxTokens: cfg.maxTokens } : {}), ...(cfg?.maxOutputBytes != null ? { maxOutputBytes: cfg.maxOutputBytes } : {}), ...(maxCostUsd.trim() ? { maxCostUsd: Number(maxCostUsd) } : {}) }
     if (mode === 'external') {
       const secretRefs: string[] = []
       const secrets: Record<string, string> = {}
       const existing = cfg?.secretRefs?.[0]
-      if (transport === 'http' && (httpToken || existing)) {
+      if (transport !== 'command' && (httpToken || existing)) {
         const nm = existing ?? `${slug(name)}__auth`
         secretRefs.push(nm)
         if (httpToken) secrets[nm] = httpToken
       }
       return transport === 'command'
         ? { mode, transport, command: command.trim(), ...(cwd.trim() ? { cwd: cwd.trim() } : {}), ...base }
-        : { mode, transport, url: url.trim(), authHeader: authHeader.trim() || 'Authorization', secretRefs, secrets, ...base }
+        : { mode, transport, url: url.trim(), ...(authHeader.trim() ? { authHeader: authHeader.trim() } : {}), secretRefs, secrets, ...base }
     }
     return {
       mode,
@@ -295,6 +295,7 @@ function PipelineDrawer({ target, targets, onClose, onSaved, onDelete }: {
             <Segmented value={transport} onChange={setTransport} options={[
               { value: 'command', label: t('agents.transportCommand') },
               { value: 'http', label: t('agents.transportHttp') },
+              { value: 'webhook', label: t('agents.transportWebhook') },
             ]} />
             {transport === 'command' ? (
               <>
@@ -304,7 +305,7 @@ function PipelineDrawer({ target, targets, onClose, onSaved, onDelete }: {
             ) : (
               <>
                 <Field label={t('agents.url')}><Input value={url} onChange={e => setUrl(e.target.value)} placeholder="http://localhost:8000/run" /></Field>
-                <Field label={t('agents.authHeader')}><Input value={authHeader} onChange={e => setAuthHeader(e.target.value)} /></Field>
+                <Field label={t('agents.authHeader')}><Input value={authHeader} placeholder={transport === 'webhook' ? 'X-Webhook-Secret' : 'Authorization'} onChange={e => setAuthHeader(e.target.value)} /></Field>
                 <Field label={t('pipelines.token')}><Input type="password" value={httpToken} onChange={e => setHttpToken(e.target.value)} placeholder={cfg?.secretRefs?.length ? '•••• (unchanged)' : ''} /></Field>
               </>
             )}

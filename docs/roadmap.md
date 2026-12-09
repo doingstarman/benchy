@@ -32,33 +32,11 @@ done-when**. Legend: ✅ shipped · 🅿️ parked · ⬜ open · 🔒 needs a p
 
 ---
 
-## Open — design-complete (no product spec needed)
+## Current and planned
 
-_All three items here shipped (2026-08-26) — see **Shipped** above: #1 agent-vs-model
-table, #2 agent health dot, #3 agent metrics in ResponseCard, plus the flake hardening._
-
----
-
-## Open — needs a product spec from you  🔒
-
-### 4. Stage 4 — Pipelines  🔒  · priority: high (next roadmap stage)
-`kind='pipeline'` is already reserved in `TargetKind`; the sidebar item is a disabled stub.
-A pipeline = a participant that is itself a chain/graph of participants. Open product
-questions I need answered before design (same fidelity as the Stage-3 prompt):
-- **Shape.** Linear chain only, or a DAG? Does a stage's output feed the next as its prompt,
-  or is there routing/branching?
-- **Members.** Can a stage be a model, an agent, *and* another pipeline (nesting)? How deep?
-- **Trace.** Does a pipeline run reuse `trace_steps` (each stage = a step, nested), or a new
-  store? (Stage 3 deliberately made `trace_steps` stage-4-queryable — likely reuse.)
-- **Metrics.** How do per-stage metrics roll up to the pipeline? Sum cost, max wall-clock,
-  etc.? `appliesTo` already has a `'pipeline'` slot.
-- **Config + UI.** How is a pipeline authored (a builder screen?) and how does it join a run?
-- **Orchestration.** benchy runs the stages (like the tool loop), vs. an external pipeline
-  benchy only observes (like an agent)? This is the load-bearing choice.
-
-### 5. Dashboard  🔒  · priority: medium
-Disabled nav stub. Needs a product spec: what does it summarize (recent runs, per-model
-trends, cost over time, arena standings?), and is it a landing surface or a report?
+- **Stage 4 — Pipelines shipped.** Internal DAG orchestration, routing, nested participants and external trace transports share Targets and the Trace Store. The Pipelines page and handshake are active. See [Stage 4](stage4-pipelines.md).
+- **Dashboard shipped.** The active Dashboard summarizes runs and results through the dashboard API.
+- **Stage 5 — Agent Benchmarking & Evaluation.** Stage 5.1 is the active reliability milestone. Environments, independent evaluators, SDK integrations, experiments, observability and expanded reporting follow in order. See [the Stage 5 specification](stage5-agent-evaluation.md).
 
 ---
 
@@ -75,11 +53,6 @@ DatasetDetail score matrix, the Models target-row delta, an `AnalyticsSummary` e
 
 ## Code health / small polish  ⬜
 
-- **Test flakes under load** (surfaced during the Stage-3 release; not regressions):
-  `src/test/version.test.ts` "reports this install" trips its 5s timeout when the machine is
-  loaded; `src/test/mock-dev-only.test.ts` contaminates when `version.test` runs immediately
-  before it (passes alone). Harden: raise/relax the version timeout; isolate the `BENCHY_DIR`/
-  server teardown so ordering can't leak. Low risk, removes release-time noise.
 - **script adapter — no command quoting.** Per spec (`shell:false`) the command is split on
   whitespace, so a path with spaces needs `cwd` + a relative command. If that bites in
   practice, add minimal quote-aware splitting (still no shell). File: `src/adapters/script.ts`.
@@ -89,10 +62,3 @@ DatasetDetail score matrix, the Models target-row delta, an `AnalyticsSummary` e
   pack` (or reorder). Documented here so the next release doesn't re-hit it.
 
 ---
-
-## Suggested order
-1. Confirm & build **#1 agent-vs-model table** (finishes Stage 3's design) — *pending your
-   go-ahead, it's a metric-display surface.*
-2. **#2 agent health** (small, completes the agents-list design).
-3. Provide the **Stage 4 (Pipelines) spec** → design → build (the next real stage).
-4. Fold in the **flake hardening** opportunistically.

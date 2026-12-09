@@ -1,3 +1,4 @@
+import type { Result } from '../../../src/types.js'
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { MetricsBar, AgentMetricsBar } from './MetricsBar'
@@ -21,6 +22,7 @@ interface ResponseCardProps {
   reasoningTokens?: number | null
   reasoningMs?: number | null
   feedback?: 'up' | 'down' | null
+  execution?: Result['execution']
   isFastest?: boolean
   isStreaming?: boolean
   error?: string | null
@@ -29,7 +31,7 @@ interface ResponseCardProps {
 export function ResponseCard({
   runId, resultId, model, text, reasoning, ttfs, totalTime,
   inputTokens, outputTokens, reasoningTokens, reasoningMs,
-  feedback: initialFeedback, isFastest, isStreaming, error,
+  feedback: initialFeedback, execution, isFastest, isStreaming, error,
 }: ResponseCardProps) {
   const { t } = useT()
   const navigate = useNavigate()
@@ -130,7 +132,7 @@ export function ResponseCard({
           <AgentMetricsBar
             steps={trace ? trace.length : null}
             tools={trace ? trace.filter(s => s.kind === 'tool').length : null}
-            agentCost={trace ? trace.reduce<number | null>((a, s) => s.cost != null ? (a ?? 0) + s.cost : a, null) : null}
+            agentCost={execution ? execution.cost.usd : trace ? trace.reduce<number | null>((a, s) => s.cost != null ? (a ?? 0) + s.cost : a, null) : null}
             totalTime={totalTime}
           />
         ) : (

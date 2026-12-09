@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS results (
   reasoning TEXT,             -- the model's thinking, kept separate from the answer
   reasoning_ms INTEGER,
   tool_calls TEXT,            -- JSON array of tool calls made on the way to the answer
+  execution TEXT,             -- execution status, attempts and cost coverage
   feedback TEXT,
   error TEXT,
   created_at INTEGER NOT NULL,
@@ -200,6 +201,8 @@ CREATE TABLE IF NOT EXISTS trace_steps (
   output_tokens INTEGER,
   cost REAL,
   payload TEXT,
+  cost_source TEXT,
+  error_scope TEXT,
   payload_truncated INTEGER NOT NULL DEFAULT 0,
   is_error INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,

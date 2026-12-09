@@ -252,6 +252,9 @@ export async function initDb(path?: string): Promise<void> {
     'ALTER TABLE results ADD COLUMN reasoning_ms INTEGER',
     // The tool calls a model made on the way to its answer, as a JSON array.
     'ALTER TABLE results ADD COLUMN tool_calls TEXT',
+    'ALTER TABLE results ADD COLUMN execution TEXT',
+    'ALTER TABLE trace_steps ADD COLUMN cost_source TEXT',
+    'ALTER TABLE trace_steps ADD COLUMN error_scope TEXT',
     // Which tools a run had enabled — NULL/absent for every run before this.
     'ALTER TABLE runs ADD COLUMN tools TEXT',
     'ALTER TABLE runs ADD COLUMN system_prompt TEXT',

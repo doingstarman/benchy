@@ -30,7 +30,15 @@ export type TraceStepKind = 'step' | 'think' | 'plan' | 'tool' | 'model' | 'retr
 // declared failure (task). Collapsing these loses the most interesting distinction.
 export type TraceErrorScope = 'agent' | 'tool' | 'task'
 
+export type CostSource = 'reported' | 'calculated' | 'independently_measured'
+export type ExecutionStatus = 'pending' | 'running' | 'completed' | 'crashed' | 'timeout' |
+  'budget_exceeded' | 'step_limit_exceeded' | 'cancelled' | 'infrastructure_error'
+export type EvaluationStatus = 'passed' | 'failed' | 'partially_completed' | 'unscored' | 'evaluator_error'
+
 export interface TraceStep {
+  reasoningTokens?: number
+  costSource?: CostSource
+  errorScope?: TraceErrorScope
   id: string
   parentId: string | null
   kind: TraceStepKind
@@ -57,10 +65,10 @@ export type Chunk =
   // An agent reporting a trajectory node it already executed. benchy stores it as
   // a trace step and does NOT act on it — never confuse this with `tool_call`.
   | { type: 'step'; step: TraceStep }
-  | { type: 'done'; usage: Usage }
+  | { type: 'done'; usage: Usage; missingUsage?: (keyof Usage)[]; cancellation?: 'supported' | 'unsupported' }
   // `scope` distinguishes a fatal process death (agent) from a task-level declared
   // failure (task); absent for ordinary model errors.
-  | { type: 'error'; message: string; scope?: TraceErrorScope }
+  | { type: 'error'; message: string; scope?: TraceErrorScope; status?: ExecutionStatus }
 
 export interface ToolSpec {
   name: string
@@ -77,6 +85,8 @@ export interface AgentAdapterOptions {
   // The task aborts on the first limit reached; absent ⇒ that limit is off.
   maxSteps?: number
   maxCostUsd?: number
+  maxOutputBytes?: number
+  authHeader?: string
   payloadCapBytes?: number
   pricingOverrides?: Record<string, import('../pricing.js').ModelPricing>
 }

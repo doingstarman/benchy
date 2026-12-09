@@ -80,7 +80,7 @@ export interface AgentHealth {
 }
 
 export interface AgentTargetConfig {
-  transport: 'command' | 'http'
+  transport: 'command' | 'http' | 'webhook'
   command?: string                        // transport='command'
   cwd?: string
   url?: string                            // transport='http'
@@ -90,7 +90,10 @@ export interface AgentTargetConfig {
   timeoutMs: number
   maxSteps: number
   maxCostUsd?: number
+  maxTokens?: number
+  maxOutputBytes?: number
   retries: number
+  retryIdempotent?: boolean
   lastHandshake?: AgentHealth             // written by the handshake route; never user-set
 }
 
@@ -114,7 +117,7 @@ export interface PipelineTargetConfig {
   nodes?: PipelineNode[]
   edges?: PipelineEdge[]
   // external — reuses the agent transport shape:
-  transport?: 'command' | 'http'
+  transport?: 'command' | 'http' | 'webhook'
   command?: string
   cwd?: string
   url?: string
@@ -126,6 +129,8 @@ export interface PipelineTargetConfig {
   maxNodes: number           // fan-out guard
   timeoutMs: number
   maxCostUsd?: number
+  maxTokens?: number
+  maxOutputBytes?: number
   lastHandshake?: AgentHealth
 }
 
@@ -341,6 +346,7 @@ export interface ToolActivity {
 }
 
 export interface Result {
+  execution?: import('./agentRun.js').ExecutionRecord
   id: string
   runId: string
   promptIndex: number
@@ -367,6 +373,8 @@ export interface Result {
 // A stored trajectory node, read back for a result. Mirrors the trace_steps row;
 // `depth` is derived from the parent chain for rendering (0-based, ≤3).
 export interface TraceStepRow {
+  costSource?: import('./adapters/base.js').CostSource
+  errorScope?: import('./adapters/base.js').TraceErrorScope
   id: string
   parentId: string | null
   depth: number

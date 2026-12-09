@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import type { FastifyInstance } from 'fastify'
 import { createServer } from '../server.js'
 import { getDb, closeDb } from '../db/index.js'
-import type { Target, PipelineTargetConfig, AgentTargetConfig, TraceStepRow } from '../types.js'
+import type { Target, PipelineTargetConfig, AgentTargetConfig, Result, TraceStepRow } from '../types.js'
 
 let server: FastifyInstance
 let base: string
@@ -198,7 +198,7 @@ async function agent(name: string, body: string): Promise<string> {
   return data<Target>(r).id
 }
 
-interface RunResult { id: string; text: string; error: string | null; providerId?: string }
+type RunResult = Result
 async function runOnce(participantId: string): Promise<{ result: RunResult; trace: TraceStepRow[] }> {
   const { runId } = data<{ runId: string }>(await req('POST', '/api/benchmark', { prompts: ['hi'], models: [participantId] }))
   let result: RunResult | undefined
@@ -384,5 +384,36 @@ describe('dashboard overview (stage 5)', () => {
     const row = d.leaderboard.find(l => l.key === pid)
     expect(row?.kind).toBe('pipeline')
     expect(row?.costUsd).toBeCloseTo(0.001, 6)   // one echo stage, cost 0.001
+  })
+})
+
+describe('Stage 5 pipeline accounting', () => {
+  it('uses the same final usage and cost in an external pipeline handshake and result', async () => {
+    const program = join(tempDir, 'external-usage.mjs')
+    writeFileSync(program, `
+      console.log(JSON.stringify({ type: 'model', name: 'gpt-4o',
+        usage: { inputTokens: 10, outputTokens: 0 }, cost: 0.001 }))
+      console.log(JSON.stringify({ type: 'done', usage: { inputTokens: 10, outputTokens: 0 } }))
+    `)
+    const id = data<Target>(await req('POST', '/api/targets', pipeline('external usage', {
+      mode: 'external', transport: 'command', command: `node ${program}`,
+    }))).id
+    const hs = data<import('../agentRun.js').HandshakeResult>(await req('POST', `/api/targets/${id}/handshake`, {}))
+    const { result } = await runOnce(id)
+    expect(hs.reportedUsage).toMatchObject({ inputTokens: 10, outputTokens: 0 })
+    expect(result.metrics).toMatchObject(hs.reportedUsage)
+    expect(result.execution?.cost).toEqual({ usd: 0.001, complete: true, sources: ['reported'] })
+  })
+
+  it('records an overage on the final stage and preserves its observed spending', async () => {
+    const member = await agent('last-stage.mjs', PROG)
+    const id = data<Target>(await req('POST', '/api/targets', pipeline('single costly stage', {
+      mode: 'internal', maxCostUsd: 0,
+      nodes: [{ id: 'only', ref: member }], edges: [],
+    }))).id
+    const { result } = await runOnce(id)
+    expect(result.execution).toMatchObject({ status: 'budget_exceeded', evaluationStatus: 'unscored',
+      cost: { usd: 0.002, sources: ['reported'] } })
+    expect(result.error).toContain('cost')
   })
 })

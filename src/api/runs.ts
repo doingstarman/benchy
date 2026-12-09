@@ -48,6 +48,7 @@ interface ResultRow {
   score: number | null
   score_detail: string | null
   code_report: string | null
+  execution: string | null
 }
 
 // Backslash-escape LIKE's own metacharacters so the query means what it says.
@@ -125,6 +126,7 @@ function rowToResult(row: ResultRow): Result {
     feedback: row.feedback as Result['feedback'],
     error: row.error,
     createdAt: row.created_at,
+    ...(row.execution ? { execution: JSON.parse(row.execution) as Result['execution'] } : {}),
     ...(row.score != null ? { score: row.score } : {}),
     ...(row.score_detail ? { scoreDetail: parseScoreDetail(row.score_detail) } : {}),
     ...(row.code_report ? { codeReport: parseCodeReport(row.code_report) } : {}),

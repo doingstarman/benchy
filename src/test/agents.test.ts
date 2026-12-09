@@ -1,3 +1,5 @@
+import { createServer as createHttpServer } from 'node:http'
+import { once } from 'node:events'
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -54,9 +56,9 @@ w({ type: 'done', usage: { inputTokens: 5, outputTokens: 7 } })
 const DEGRADED = `process.stdout.write('4')`
 // Process death.
 const CRASH = `process.stderr.write('boom'); process.exit(1)`
-// Echoes an injected secret, to prove env injection works (and that the API never
-// returns the value).
-const ECHO_SECRET = `process.stdout.write(JSON.stringify({ type: 'token', text: process.env.MY_SECRET || 'none' }) + '\\n')`
+// Only prints the verification marker if the exact injected value reached the process.
+const verifySecret = (expected: string) => `process.stdout.write(JSON.stringify({ type: 'token',
+  text: process.env.MY_SECRET === ${JSON.stringify(expected)} ? 'injected' : 'mismatch' }) + '\\n')`
 
 function agentBody(command: string, extra: Partial<AgentTargetConfig> & { secrets?: Record<string, string> } = {}) {
   return {
@@ -130,11 +132,11 @@ describe('agent secrets are stored by name and never returned', () => {
   it('injects the resolved secret into the child env at spawn', async () => {
     const created = await req('POST', '/api/targets', {
       kind: 'agent', name: 'echo-secret',
-      config: { transport: 'command', command: `node ${script('echo.mjs', ECHO_SECRET)}`, timeoutMs: 8000, maxSteps: 40, retries: 0, secrets: { MY_SECRET: 'injected-42' } },
+      config: { transport: 'command', command: `node ${script('echo.mjs', verifySecret('injected-42'))}`, timeoutMs: 8000, maxSteps: 40, retries: 0, secrets: { MY_SECRET: 'injected-42' } },
     })
     const t = data<Target>(created)
     const hs = data<{ output: string }>(await req('POST', `/api/targets/${encodeURIComponent(t.id)}/handshake`, {}))
-    expect(hs.output).toContain('injected-42')
+    expect(hs.output).toBe('injected')
   })
 })
 
@@ -274,14 +276,222 @@ describe('agent endpoints refuse cross-site and handle bad targets', () => {
   it('a saved agent keeps its secret across an edit that does not resend the value', async () => {
     const created = data<Target>(await req('POST', '/api/targets', {
       kind: 'agent', name: 'keep-secret',
-      config: { transport: 'command', command: `node ${script('echo2.mjs', ECHO_SECRET)}`, timeoutMs: 8000, maxSteps: 40, retries: 0, secrets: { MY_SECRET: 'persist-me' } },
+      config: { transport: 'command', command: `node ${script('echo2.mjs', verifySecret('persist-me'))}`, timeoutMs: 8000, maxSteps: 40, retries: 0, secrets: { MY_SECRET: 'persist-me' } },
     }))
     // First run injects the secret.
-    expect(data<{ output: string }>(await req('POST', `/api/targets/${encodeURIComponent(created.id)}/handshake`, {})).output).toContain('persist-me')
+    expect(data<{ output: string }>(await req('POST', `/api/targets/${encodeURIComponent(created.id)}/handshake`, {})).output).toBe('injected')
     // An edit that keeps the ref but sends NO new value must not wipe the stored one.
     await req('PATCH', `/api/targets/${encodeURIComponent(created.id)}`, {
-      config: { transport: 'command', command: `node ${script('echo2.mjs', ECHO_SECRET)}`, timeoutMs: 9000, maxSteps: 40, retries: 0, secretRefs: ['MY_SECRET'] },
+      config: { transport: 'command', command: `node ${script('echo2.mjs', verifySecret('persist-me'))}`, timeoutMs: 9000, maxSteps: 40, retries: 0, secretRefs: ['MY_SECRET'] },
     })
-    expect(data<{ output: string }>(await req('POST', `/api/targets/${encodeURIComponent(created.id)}/handshake`, {})).output).toContain('persist-me')
+    expect(data<{ output: string }>(await req('POST', `/api/targets/${encodeURIComponent(created.id)}/handshake`, {})).output).toBe('injected')
   })
+})
+
+async function runAgent(id: string): Promise<import('../types.js').Result> {
+  const started = await req('POST', '/api/benchmark', { prompts: ['test'], models: [id] })
+  expect(started.status).toBe(202)
+  const { runId } = data<{ runId: string }>(started)
+  const deadline = Date.now() + 3000
+  while (Date.now() < deadline) {
+    const run = data<{ status: string; results: import('../types.js').Result[] }>(await req('GET', `/api/runs/${runId}`))
+    if (run.status === 'done' || run.status === 'error') return run.results[0]
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+  throw new Error('Agent benchmark did not complete')
+}
+
+describe('Stage 5 execution accounting', () => {
+  it('uses final usage field by field and prices the real models without charging parent summaries', async () => {
+    const program = `
+      const emit = event => console.log(JSON.stringify(event))
+      emit({ type: 'step', id: 'group', cost: 99 })
+      emit({ type: 'model', id: 'a', parent: 'group', name: 'gpt-4o',
+        usage: { inputTokens: 10, outputTokens: 0 } })
+      emit({ type: 'model', id: 'b', parent: 'group', model: 'gpt-4o-mini', name: 'routing',
+        usage: { inputTokens: 20, outputTokens: 0 } })
+      emit({ type: 'model', name: 'unpriced-model', usage: { inputTokens: 7, outputTokens: 0 } })
+      emit({ type: 'done', usage: { inputTokens: 38, reasoningTokens: 0 } })
+    `
+    const t = data<Target>(await req('POST', '/api/targets', agentBody(`node ${script('ledger.mjs', program)}`)))
+    const hs = data<import('../agentRun.js').HandshakeResult>(await req('POST', `/api/targets/${t.id}/handshake`, {}))
+    const result = await runAgent(t.id)
+    expect(hs.reportedUsage).toEqual({ inputTokens: 38, outputTokens: 0, reasoningTokens: 0 })
+    expect(result.metrics).toMatchObject(hs.reportedUsage)
+    expect(result.execution?.cost.usd).toBeCloseTo((10 * 2.5 + 20 * 0.15) / 1e6, 12)
+    expect(result.execution?.cost).toMatchObject({ complete: false, sources: ['calculated'] })
+    expect(result.execution).toMatchObject({ status: 'completed', evaluationStatus: 'unscored' })
+  })
+
+  it('accumulates failed attempts and leaves retries disabled without an idempotency assertion', async () => {
+    const marker = join(tempDir, 'retry-marker')
+    const program = `
+      import { existsSync, writeFileSync } from 'node:fs'
+      const marker = ${JSON.stringify(marker)}
+      const retry = existsSync(marker)
+      console.log(JSON.stringify({ type: 'model', id: 'model', name: 'gpt-4o',
+        cost: retry ? 0.002 : 0.001, usage: { inputTokens: retry ? 3 : 2, outputTokens: 0 } }))
+      if (!retry) {
+        writeFileSync(marker, '')
+        process.exitCode = 1
+      } else {
+        console.log(JSON.stringify({ type: 'token', text: 'recovered' }))
+      }
+    `
+    const command = `node ${script('retry.mjs', program)}`
+    const unsafe = data<Target>(await req('POST', '/api/targets', agentBody(command, { retries: 1 })))
+    const single = await runAgent(unsafe.id)
+    expect(single.execution).toMatchObject({ status: 'crashed', retryCount: 0 })
+    rmSync(marker)
+    const safe = data<Target>(await req('POST', '/api/targets', agentBody(command, { retries: 1, retryIdempotent: true })))
+    const result = await runAgent(safe.id)
+    expect(result.text).toBe('recovered')
+    expect(result.metrics.inputTokens).toBe(5)
+    expect(result.metrics.outputTokens).toBe(0)
+    expect(result.execution).toMatchObject({ status: 'completed', retryCount: 1,
+      cost: { usd: 0.003, complete: true, sources: ['reported'] } })
+    const attempts = result.execution!.attempts
+    expect(attempts.map(attempt => attempt.status)).toEqual(['crashed', 'completed'])
+    expect(result.metrics.totalTime).toBeGreaterThanOrEqual(attempts.reduce((sum, attempt) => sum + attempt.durationMs, 0))
+    const trace = data<TraceStepRow[]>(await req('GET', `/api/results/${result.id}/trace`))
+    expect(trace.map(step => step.id)).toEqual(attempts.map(attempt => `${result.id}:${attempt.id}:model`))
+  })
+
+  it('distinguishes no telemetry from zero and redacts split secret tokens', async () => {
+    const program = `
+      const key = process.env.KEY
+      for (const text of [key.slice(0, 3), key.slice(3)]) console.log(JSON.stringify({ type: 'token', text }))
+    `
+    const target = data<Target>(await req('POST', '/api/targets', agentBody(`node ${script('redact.mjs', program)}`, {
+      secrets: { KEY: 'private-test-marker' },
+    })))
+    const result = await runAgent(target.id)
+    expect(result.text).toBe('[redacted]')
+    expect(result.metrics).toMatchObject({ inputTokens: null, outputTokens: null })
+    expect(result.execution?.cost).toEqual({ usd: null, complete: false, sources: [] })
+  })
+
+  it.each([
+    [{ maxSteps: 0 }, 'step_limit_exceeded'],
+    [{ maxCostUsd: 0 }, 'budget_exceeded'],
+    [{ maxTokens: 0 }, 'budget_exceeded'],
+    [{ maxOutputBytes: 16 }, 'infrastructure_error'],
+  ] as const)('enforces %j and records %s', async (limits, status) => {
+    const target = data<Target>(await req('POST', '/api/targets', agentBody(`node ${script('limits.mjs', FULL)}`, limits)))
+    const result = await runAgent(target.id)
+    expect(result.execution).toMatchObject({ status, evaluationStatus: 'unscored' })
+    expect(result.error).toBeTruthy()
+  })
+
+  it('counts linked tool failures once and unlinked scope-tool errors as failed calls', async () => {
+    const program = `
+      const emit = event => console.log(JSON.stringify(event))
+      emit({ type: 'tool', id: 'failed', name: 'search', isError: true })
+      emit({ type: 'error', parent: 'failed', scope: 'tool', name: 'first failure' })
+      emit({ type: 'error', scope: 'tool', name: 'second failure' })
+      emit({ type: 'tool', name: 'search retry' })
+      emit({ type: 'token', text: 'recovered' })
+    `
+    const t = data<Target>(await req('POST', '/api/targets', agentBody(`node ${script('tool-errors.mjs', program)}`)))
+    const result = await runAgent(t.id)
+    const { traceAggregate } = await import('../traceStore.js')
+    expect(traceAggregate(result.id)).toMatchObject({ toolCalls: 3, toolErrors: 2 })
+    expect(result.execution?.status).toBe('completed')
+    expect(result.text).toBe('recovered')
+  })
+})
+
+describe('remote agent transport limits', () => {
+  it.each(['headers', 'body'] as const)('times out a remote agent stalled on %s and sends configured authentication', async phase => {
+    let authorization: string | string[] | undefined
+    const remote = createHttpServer((request, response) => {
+      authorization = request.headers['x-benchy-test']
+      request.resume()
+      if (phase === 'body') {
+        response.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
+        response.write('{"type":"step","name":"started"}\n')
+      }
+    })
+    remote.listen(0, '127.0.0.1')
+    await once(remote, 'listening')
+    const address = remote.address()
+    if (!address || typeof address === 'string') throw new Error('Remote HTTP fixture has no address')
+    try {
+      const t = data<Target>(await req('POST', '/api/targets', {
+        kind: 'agent', name: `remote-stall-${phase}`,
+        config: { transport: 'http', url: `http://127.0.0.1:${address.port}/agent`,
+          timeoutMs: 200, authHeader: 'X-Benchy-Test', secrets: { TEST_HTTP_KEY: 'test-secret' } },
+      }))
+      const result = await runAgent(t.id)
+      expect(authorization).toBe('test-secret')
+      expect(result.execution).toMatchObject({ status: 'timeout', evaluationStatus: 'unscored' })
+      expect(JSON.stringify(result)).not.toContain('test-secret')
+      expect(result.error).toContain('timed out')
+    } finally {
+      remote.close()
+      remote.closeAllConnections()
+    }
+  })
+
+  it('handles webhook NDJSON and reports disconnect-only cancellation', async () => {
+    let authorization: string | string[] | undefined
+    const remote = createHttpServer((request, response) => {
+      authorization = request.headers['x-webhook-secret']
+      request.resume()
+      response.writeHead(200, { 'Content-Type': 'application/x-ndjson' })
+      response.end([
+        '{"type":"model","name":"gpt-4o","usage":{"inputTokens":7,"outputTokens":0}}',
+        '{"type":"done","usage":{"inputTokens":7,"outputTokens":0},"cancellation":"unsupported"}',
+      ].join('\n'))
+    })
+    remote.listen(0, '127.0.0.1')
+    await once(remote, 'listening')
+    const address = remote.address()
+    if (!address || typeof address === 'string') throw new Error('Remote HTTP fixture has no address')
+    try {
+      const t = data<Target>(await req('POST', '/api/targets', {
+        kind: 'agent', name: 'explicit-webhook',
+        config: { transport: 'webhook', url: `http://127.0.0.1:${address.port}/invoke`,
+          secrets: { TEST_WEBHOOK_KEY: 'webhook-test-secret' } },
+      }))
+      const hs = data<import('../agentRun.js').HandshakeResult>(await req('POST', `/api/targets/${t.id}/handshake`, {}))
+      expect(authorization).toBe('webhook-test-secret')
+      expect(hs).toMatchObject({ cancellation: 'disconnect-only', remoteCancellation: 'unsupported', executionStatus: 'completed',
+        reportedUsage: { inputTokens: 7, outputTokens: 0 }, cost: { complete: true, sources: ['calculated'] } })
+    } finally {
+      remote.close()
+      remote.closeAllConnections()
+    }
+  })
+})
+
+it('bounds concurrent remote executions across independent runs', async () => {
+  let active = 0
+  let peak = 0
+  const remote = createHttpServer((request, response) => {
+    request.resume()
+    active++
+    peak = Math.max(peak, active)
+    setTimeout(() => {
+      active--
+      response.writeHead(200, { 'Content-Type': 'application/json' })
+      response.end('{"text":"ok"}')
+    }, 100)
+  })
+  remote.listen(0, '127.0.0.1')
+  await once(remote, 'listening')
+  const address = remote.address()
+  if (!address || typeof address === 'string') throw new Error('Remote HTTP fixture has no address')
+  try {
+    const t = data<Target>(await req('POST', '/api/targets', {
+      kind: 'agent', name: 'concurrency fixture',
+      config: { transport: 'http', url: `http://127.0.0.1:${address.port}/agent` },
+    }))
+    const results = await Promise.all(Array.from({ length: 7 }, () => runAgent(t.id)))
+    expect(results.map(result => result.text)).toEqual(Array(7).fill('ok'))
+    expect(peak).toBe(4)
+  } finally {
+    remote.close()
+    remote.closeAllConnections()
+  }
 })

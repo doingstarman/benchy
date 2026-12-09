@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { scriptAdapter } from './script.js'
@@ -81,4 +81,38 @@ describe('script adapter — agent trace streaming', () => {
     const err = chunks.find(c => c.type === 'error')
     expect(err && err.type === 'error' && /step limit/.test(err.message)).toBe(true)
   })
+})
+
+it.skipIf(process.platform !== 'linux')('terminates descendants in the command process group on cancellation', async () => {
+  const pidFile = join(dir, 'descendant.pid')
+  const descendant = write('descendant.mjs', `
+    import { writeFileSync } from 'node:fs'
+    writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+    console.log(JSON.stringify({ type: 'token', text: 'ready' }))
+    setInterval(() => {}, 1000)
+  `)
+  const parent = write('parent.mjs', `
+    import { spawn } from 'node:child_process'
+    spawn(process.execPath, [${JSON.stringify(descendant)}], { stdio: 'inherit' })
+    setInterval(() => {}, 1000)
+  `)
+  const controller = new AbortController()
+  const safetyTimeout = AbortSignal.timeout(2000)
+  const signal = AbortSignal.any([controller.signal, safetyTimeout])
+  for await (const chunk of scriptAdapter.stream(MSGS, {
+    model: 'test', baseUrl: `node ${parent}`, agent: {}, signal,
+  })) {
+    if (chunk.type === 'token' && chunk.text === 'ready') controller.abort()
+  }
+  expect(controller.signal.aborted).toBe(true)
+  expect(existsSync(pidFile)).toBe(true)
+  const pid = Number(readFileSync(pidFile, 'utf8'))
+  const status = () => {
+    try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.[0] } catch { return undefined }
+  }
+  const deadline = Date.now() + 1000
+  while (Date.now() < deadline && status() && status() !== 'Z') {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  expect([undefined, 'Z']).toContain(status())
 })

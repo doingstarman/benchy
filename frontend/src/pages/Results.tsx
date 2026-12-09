@@ -31,12 +31,13 @@ function cellKey(promptIndex: number, model: string) {
 // on the backend: steps = node count, tool calls / errors over `tool` steps, agent
 // cost = summed step cost (null if no step reported one).
 function traceAgg(steps: TraceStepRow[]) {
-  let toolCalls = 0, toolErrors = 0, cost = 0, sawCost = false
+  const tools = new Map(steps.filter(step => step.kind === 'tool').map(step => [step.id, step.isError]))
+  let cost = 0, sawCost = false
   for (const s of steps) {
-    if (s.kind === 'tool') { toolCalls++; if (s.isError) toolErrors++ }
+    if (s.errorScope === 'tool') tools.set(s.parentId && tools.has(s.parentId) ? s.parentId : s.id, true)
     if (s.cost != null) { cost += s.cost; sawCost = true }
   }
-  return { steps: steps.length, toolCalls, toolErrors, agentCost: sawCost ? cost : null }
+  return { steps: steps.length, toolCalls: tools.size, toolErrors: [...tools.values()].filter(Boolean).length, agentCost: sawCost ? cost : null }
 }
 
 export function Results() {
@@ -115,6 +116,7 @@ export function Results() {
           ...prev,
           [k]: {
             ...(prev[k] ?? {}),
+            ...(e.text !== undefined ? { text: e.text, reasoning: e.reasoning ?? '' } : {}),
             ttfs: e.ttfs,
             totalTime: e.totalTime,
             inputTokens: e.usage.inputTokens,
@@ -129,7 +131,7 @@ export function Results() {
     } else if (e.event === 'cell_error') {
       setCells(prev => {
         const k = cellKey(e.promptIndex, e.model)
-        return { ...prev, [k]: { ...(prev[k] ?? { text: '', reasoning: '', ttfs: null, totalTime: null, inputTokens: null, outputTokens: null, reasoningTokens: null, reasoningMs: null }), done: true, error: e.error } }
+        return { ...prev, [k]: { ...(prev[k] ?? { text: '', reasoning: '', ttfs: null, totalTime: null, inputTokens: null, outputTokens: null, reasoningTokens: null, reasoningMs: null }), ...(e.text !== undefined ? { text: e.text, reasoning: e.reasoning ?? '' } : {}), done: true, error: e.error } }
       })
     } else if (e.event === 'run_done') {
       setIsLive(false)
@@ -183,10 +185,10 @@ export function Results() {
         }
         if (!hasTrace) return base
         const agg = traceAgg(traces.get(r.id) ?? [])
-        return { ...base, steps: agg.steps, toolCalls: agg.toolCalls, toolErrors: agg.toolErrors, agentCost: agg.agentCost }
+        return { ...base, steps: agg.steps, toolCalls: agg.toolCalls, toolErrors: agg.toolErrors, agentCost: r.execution ? r.execution.cost.usd : agg.agentCost }
       })
       const processError = rows.some(r => r.error != null) ||
-        (hasTrace && rows.some(r => (traces.get(r.id) ?? []).some(s => s.kind === 'error')))
+        (hasTrace && rows.some(r => (traces.get(r.id) ?? []).some(s => s.kind === 'error' && s.errorScope !== 'tool')))
       return [{
         key: col,
         label: hasTrace ? (participantNames.get(col) ?? col) : col.split(':').slice(1).join(':') || col,
@@ -378,6 +380,7 @@ export function Results() {
               key={model}
               runId={run.id}
               resultId={result?.id}
+              execution={result?.execution}
               model={model}
               text={cell?.text ?? ''}
               reasoning={cell?.reasoning ?? ''}

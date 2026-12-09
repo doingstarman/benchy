@@ -55,19 +55,26 @@ interface AgentConfigInput {
   timeoutMs?: number
   maxSteps?: number
   maxCostUsd?: number
+  maxTokens?: number
+  maxOutputBytes?: number
+  retryIdempotent?: boolean
   retries?: number
 }
 
 // Validate an agent config, persist any provided secret values under their names,
 // and return the value-free config to store on the target row.
 async function buildAgentConfig(input: AgentConfigInput): Promise<{ error: string } | { config: AgentTargetConfig }> {
-  const transport = input.transport === 'http' ? 'http' : input.transport === 'command' ? 'command' : null
-  if (!transport) return { error: 'config.transport must be "command" or "http"' }
+  const transport = input.transport === 'http' || input.transport === 'command' || input.transport === 'webhook' ? input.transport : null
+  if (!transport) return { error: 'config.transport must be "command", "http", or "webhook"' }
   if (transport === 'command' && !(typeof input.command === 'string' && input.command.trim())) {
     return { error: 'config.command is required for a command agent' }
   }
-  if (transport === 'http' && !(typeof input.url === 'string' && input.url.trim())) {
+  if (transport !== 'command' && !(typeof input.url === 'string' && input.url.trim())) {
     return { error: 'config.url is required for an http agent' }
+  }
+  if (input.authHeader !== undefined && (typeof input.authHeader !== 'string' ||
+      !/^[a-zA-Z0-9!#$%&'*+.^_`|~-]+$/.test(input.authHeader))) {
+    return { error: 'config.authHeader must be an HTTP header name' }
   }
   const num = (v: unknown, dflt: number) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : dflt)
 
@@ -89,14 +96,17 @@ async function buildAgentConfig(input: AgentConfigInput): Promise<{ error: strin
     transport,
     ...(transport === 'command' ? { command: (input.command as string).trim() } : {}),
     ...(input.cwd ? { cwd: input.cwd } : {}),
-    ...(transport === 'http' ? { url: (input.url as string).trim() } : {}),
+    ...(transport !== 'command' ? { url: (input.url as string).trim() } : {}),
     ...(input.authHeader ? { authHeader: input.authHeader } : {}),
     ...(Object.keys(env).length ? { env } : {}),
     ...(refs.size ? { secretRefs: [...refs] } : {}),
     timeoutMs: num(input.timeoutMs, 120_000),
     maxSteps: num(input.maxSteps, 40),
     ...(input.maxCostUsd != null ? { maxCostUsd: num(input.maxCostUsd, 0) } : {}),
-    retries: num(input.retries, 0),
+    ...(input.maxTokens != null ? { maxTokens: Math.floor(num(input.maxTokens, 0)) } : {}),
+    ...(input.maxOutputBytes != null ? { maxOutputBytes: Math.floor(num(input.maxOutputBytes, 0)) } : {}),
+    retries: Math.floor(num(input.retries, 0)),
+    ...(input.retryIdempotent === true ? { retryIdempotent: true } : {}),
   }
   return { config }
 }
@@ -107,7 +117,7 @@ interface PipelineConfigInput {
   edges?: unknown
   transport?: string; command?: string; cwd?: string; url?: string; authHeader?: string
   env?: Record<string, string>; secretRefs?: string[]; secrets?: Record<string, string>
-  maxDepth?: number; maxNodes?: number; timeoutMs?: number; maxCostUsd?: number
+  maxDepth?: number; maxNodes?: number; timeoutMs?: number; maxCostUsd?: number; maxTokens?: number; maxOutputBytes?: number
 }
 
 type Db = ReturnType<typeof getDb>
@@ -163,6 +173,8 @@ async function buildPipelineConfig(input: PipelineConfigInput, selfId?: string):
     maxDepth, maxNodes,
     timeoutMs: num(input.timeoutMs, 120_000),
     ...(input.maxCostUsd != null ? { maxCostUsd: num(input.maxCostUsd, 0) } : {}),
+    ...(input.maxTokens != null ? { maxTokens: Math.floor(num(input.maxTokens, 0)) } : {}),
+    ...(input.maxOutputBytes != null ? { maxOutputBytes: Math.floor(num(input.maxOutputBytes, 0)) } : {}),
   }
 
   if (mode === 'external') {

@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { homedir } from 'node:os'
 import type { Adapter, AdapterConfig, Chunk, Message } from './base.js'
-import { createTraceParser, createLineStreamer } from './protocol.js'
+import { StringDecoder } from 'node:string_decoder'
+import { agentDone, createTraceParser, createLineStreamer } from './protocol.js'
 
 // A grace window between SIGTERM and SIGKILL: a well-behaved agent flushes and
 // exits on the term; a wedged one (or a grandchild holding the stdout pipe) is
@@ -19,7 +20,7 @@ function termTree(child: ChildProcess): void {
     try { spawn('taskkill', ['/pid', String(child.pid), '/t'], { windowsHide: true }).on('error', () => {}) }
     catch { child.kill('SIGTERM') }
   } else {
-    child.kill('SIGTERM')
+    try { process.kill(-child.pid, 'SIGTERM') } catch { /* group exited */ }
   }
 }
 
@@ -31,7 +32,7 @@ function killTree(child: ChildProcess): void {
     try { spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true }).on('error', () => {}) }
     catch { child.kill('SIGKILL') }
   } else {
-    child.kill('SIGKILL')
+    try { process.kill(-child.pid, 'SIGKILL') } catch { /* group exited */ }
   }
 }
 
@@ -50,7 +51,7 @@ export const scriptAdapter: Adapter = {
     const a = config.agent ?? {}
 
     const parser = createTraceParser({
-      model: config.model,
+      model: config.agent ? undefined : config.model,
       pricingOverrides: a.pricingOverrides,
       payloadCapBytes: a.payloadCapBytes,
     })
@@ -87,10 +88,10 @@ export const scriptAdapter: Adapter = {
     let hardTimer: NodeJS.Timeout | undefined
     const stopTimers = () => { if (killTimer) clearTimeout(killTimer); if (hardTimer) clearTimeout(hardTimer) }
 
-    const abort = (message: string): void => {
+    const abort = (message: string, status: 'step_limit_exceeded' | 'budget_exceeded' | 'infrastructure_error'): void => {
       if (terminal) return
       terminal = true
-      queue.push({ type: 'error', message, scope: 'agent' })
+      queue.push({ type: 'error', message, scope: 'agent', status })
       stopTimers()
       termTree(child)
       hardTimer = setTimeout(() => { killTree(child); finish() }, KILL_GRACE_MS)
@@ -98,8 +99,8 @@ export const scriptAdapter: Adapter = {
     }
 
     function enforceLimits(): void {
-      if (a.maxSteps != null && steps > a.maxSteps) abort(`step limit reached (${a.maxSteps})`)
-      else if (a.maxCostUsd != null && costUsd > a.maxCostUsd) abort(`cost limit reached ($${a.maxCostUsd})`)
+      if (a.maxSteps != null && steps > a.maxSteps) abort(`step limit reached (${a.maxSteps})`, 'step_limit_exceeded')
+      else if (a.maxCostUsd != null && costUsd > a.maxCostUsd) abort(`cost limit reached ($${a.maxCostUsd})`, 'budget_exceeded')
     }
 
     try {
@@ -109,31 +110,46 @@ export const scriptAdapter: Adapter = {
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: false,
         windowsHide: true,
+        detached: process.platform !== 'win32',
       })
     } catch (e) {
-      yield { type: 'error', message: e instanceof Error ? e.message : String(e), scope: 'agent' }
+      yield { type: 'error', message: e instanceof Error ? e.message : String(e), scope: 'agent', status: 'infrastructure_error' }
       return
     }
 
     // User stop: force-kill the child tree at once (graceful term alone doesn't
     // terminate a console child on Windows). 'close' then finishes the stream
     // normally — a stop is not a failure, so no error chunk.
-    config.signal?.addEventListener('abort', () => { try { killTree(child) } catch { /* already gone */ } }, { once: true })
+    const stop = () => { killTree(child); finish() }
+    config.signal?.addEventListener('abort', stop, { once: true })
+    if (config.signal?.aborted) stop()
 
     let stderr = ''
+    let outputBytes = 0
+    const decoder = new StringDecoder('utf8')
     const stdin = child.stdin
-    child.stdout?.on('data', (d: Buffer) => { emit(streamer.feed(d.toString())) })
-    child.stderr?.on('data', (d: Buffer) => { stderr += d.toString() })
+    function countOutput(data: Buffer): boolean {
+      outputBytes += data.byteLength
+      if (outputBytes <= (a.maxOutputBytes ?? Infinity)) return true
+      abort('agent output limit reached', 'infrastructure_error')
+      return false
+    }
+    child.stdout?.on('data', (data: Buffer) => {
+      if (!terminal && countOutput(data)) emit(streamer.feed(decoder.write(data)))
+    })
+    child.stderr?.on('data', (data: Buffer) => {
+      if (!terminal && countOutput(data)) stderr += data.toString()
+    })
     stdin?.on('error', () => { /* agent may exit before reading stdin */ })
-    child.on('error', e => { if (!terminal) { terminal = true; queue.push({ type: 'error', message: e.message, scope: 'agent' }) } stopTimers(); finish() })
+    child.on('error', e => { if (!terminal) { terminal = true; queue.push({ type: 'error', message: e.message, scope: 'agent', status: 'infrastructure_error' }) } stopTimers(); finish() })
     child.on('close', code => {
       stopTimers()
       if (terminal) { finish(); return }
-      emit(streamer.flush())
+      emit([...streamer.feed(decoder.end()), ...streamer.flush()])
       if (code !== 0) {
         queue.push({ type: 'error', message: stderr.trim() || `agent exited with code ${code}`, scope: 'agent' })
       } else if (!sawDone) {
-        queue.push({ type: 'done', usage: { inputTokens: 0, outputTokens: 0 } })
+        queue.push(config.agent ? agentDone() : { type: 'done', usage: { inputTokens: 0, outputTokens: 0 } })
       }
       finish()
     })
@@ -142,7 +158,7 @@ export const scriptAdapter: Adapter = {
       killTimer = setTimeout(() => {
         if (terminal) return
         terminal = true
-        queue.push({ type: 'error', message: `agent timed out after ${a.timeoutMs}ms`, scope: 'agent' })
+        queue.push({ type: 'error', message: `agent timed out after ${a.timeoutMs}ms`, scope: 'agent', status: 'timeout' })
         termTree(child)
         hardTimer = setTimeout(() => { killTree(child); finish() }, KILL_GRACE_MS)
         wake()
@@ -160,7 +176,8 @@ export const scriptAdapter: Adapter = {
       }
     } finally {
       stopTimers()
-      if (child.exitCode == null && child.signalCode == null) killTree(child)
+      config.signal?.removeEventListener('abort', stop)
+      if (process.platform !== 'win32' || (child.exitCode == null && child.signalCode == null)) killTree(child)
     }
   },
 }
