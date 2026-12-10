@@ -16,18 +16,29 @@ const RESERVED = new Set([
     'scope', 'isError', 'is_error',
 ]);
 function num(v) {
-    return typeof v === 'number' && Number.isFinite(v) ? v : null;
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
 }
 function str(v) {
     return typeof v === 'string' ? v : null;
 }
 function usageTokens(u) {
     if (!u || typeof u !== 'object')
-        return { input: null, output: null };
+        return {};
     const o = u;
     return {
-        input: num(o.inputTokens) ?? num(o.input_tokens),
-        output: num(o.outputTokens) ?? num(o.output_tokens),
+        inputTokens: num(o.inputTokens) ?? num(o.input_tokens) ?? undefined,
+        outputTokens: num(o.outputTokens) ?? num(o.output_tokens) ?? undefined,
+        reasoningTokens: num(o.reasoningTokens) ?? num(o.reasoning_tokens) ?? undefined,
+    };
+}
+export function agentDone(rawUsage) {
+    const reported = usageTokens(rawUsage);
+    const missingUsage = ['inputTokens', 'outputTokens'].filter(key => reported[key] === undefined);
+    return {
+        type: 'done',
+        usage: { inputTokens: reported.inputTokens ?? 0, outputTokens: reported.outputTokens ?? 0,
+            ...(reported.reasoningTokens !== undefined ? { reasoningTokens: reported.reasoningTokens } : {}) },
+        ...(missingUsage.length ? { missingUsage } : {}),
     };
 }
 function stepKind(type, rawKind) {
@@ -70,18 +81,11 @@ export function createTraceParser(opts = {}) {
     const cap = opts.payloadCapBytes ?? DEFAULT_PAYLOAD_CAP;
     const warnings = [];
     const seen = new Set();
+    const toolIds = new Set();
     const depthById = new Map();
     const parentById = new Map();
     let order = 0;
     const asToken = (line) => [{ type: 'token', text: line + '\n' }];
-    const resolveCost = (explicit, input, output) => {
-        if (explicit != null)
-            return explicit;
-        if (opts.model && input != null && output != null) {
-            return computeCost(resolvePricing(opts.model, opts.pricingOverrides), input, output);
-        }
-        return null;
-    };
     // Assign a unique id, then resolve the parent to an EARLIER id — a forward or
     // unknown ref is dropped to null with a warning, never fatal. Nesting past
     // MAX_DEPTH is flattened by reparenting onto the nearest allowed ancestor.
@@ -133,8 +137,10 @@ export function createTraceParser(opts = {}) {
         if (type === 'reasoning')
             return [{ type: 'reasoning', text: str(raw.text) ?? '' }];
         if (type === 'done') {
-            const u = usageTokens(raw.usage);
-            return [{ type: 'done', usage: { inputTokens: u.input ?? 0, outputTokens: u.output ?? 0 } }];
+            const done = agentDone(raw.usage);
+            if (raw.cancellation === 'supported' || raw.cancellation === 'unsupported')
+                done.cancellation = raw.cancellation;
+            return [done];
         }
         if (type === 'error') {
             const scope = str(raw.scope) ?? 'agent';
@@ -142,10 +148,12 @@ export function createTraceParser(opts = {}) {
             // A tool-scope error is recoverable: it becomes a trace step, not a fatal
             // chunk, so the run keeps going and the trajectory records the failure.
             if (scope === 'tool') {
-                const { id, parentId } = place(raw.id, raw.parent ?? raw.parentId);
+                const toolId = str(raw.id);
+                const matchingTool = toolId !== null && toolIds.has(toolId) ? toolId : null;
+                const { id, parentId } = place(matchingTool === null ? raw.id : null, raw.parent ?? raw.parentId ?? matchingTool);
                 const { payload, truncated } = buildPayload(raw, cap);
                 const step = {
-                    id, parentId, kind: 'error', name: message, ms: num(raw.ms),
+                    id, parentId, kind: 'error', errorScope: 'tool', name: message, ms: num(raw.ms),
                     inputTokens: null, outputTokens: null, cost: null,
                     payload, payloadTruncated: truncated, isError: true,
                 };
@@ -158,15 +166,25 @@ export function createTraceParser(opts = {}) {
         const u = usageTokens(raw.usage);
         const { payload, truncated } = buildPayload(raw, cap);
         const isError = raw.isError === true || raw.is_error === true;
+        const kind = stepKind(type, raw.kind);
+        if (kind === 'tool')
+            toolIds.add(id);
+        const model = str(raw.model) ?? str(raw.name) ?? opts.model;
+        const reported = num(raw.cost);
+        const cost = reported ?? (kind === 'model' && model
+            ? computeCost(resolvePricing(model, opts.pricingOverrides), u.inputTokens ?? null, u.outputTokens ?? null)
+            : null);
         const step = {
             id,
             parentId,
-            kind: stepKind(type, raw.kind),
-            name: str(raw.name),
+            kind,
+            name: str(raw.name) ?? (kind === 'model' ? model ?? null : null),
             ms: num(raw.ms),
-            inputTokens: u.input,
-            outputTokens: u.output,
-            cost: resolveCost(num(raw.cost), u.input, u.output),
+            inputTokens: u.inputTokens ?? null,
+            outputTokens: u.outputTokens ?? null,
+            ...(u.reasoningTokens !== undefined ? { reasoningTokens: u.reasoningTokens } : {}),
+            cost,
+            ...(cost != null ? { costSource: reported != null ? 'reported' : 'calculated' } : {}),
             payload,
             payloadTruncated: truncated,
             isError,
@@ -188,23 +206,29 @@ export async function* streamNdjson(body, opts = {}) {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let sawDone = false;
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done)
-            break;
-        for (const c of streamer.feed(decoder.decode(value, { stream: true }))) {
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done)
+                break;
+            for (const c of streamer.feed(decoder.decode(value, { stream: true }))) {
+                if (c.type === 'done')
+                    sawDone = true;
+                yield c;
+            }
+        }
+        for (const c of streamer.flush()) {
             if (c.type === 'done')
                 sawDone = true;
             yield c;
         }
+        if (!sawDone)
+            yield agentDone();
     }
-    for (const c of streamer.flush()) {
-        if (c.type === 'done')
-            sawDone = true;
-        yield c;
+    finally {
+        void reader.cancel().catch(() => { });
+        reader.releaseLock();
     }
-    if (!sawDone)
-        yield { type: 'done', usage: { inputTokens: 0, outputTokens: 0 } };
 }
 export function createLineStreamer(parser) {
     let buffer = '';

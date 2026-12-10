@@ -77,6 +77,7 @@ function rowToResult(row) {
         feedback: row.feedback,
         error: row.error,
         createdAt: row.created_at,
+        ...(row.execution ? { execution: JSON.parse(row.execution) } : {}),
         ...(row.score != null ? { score: row.score } : {}),
         ...(row.score_detail ? { scoreDetail: parseScoreDetail(row.score_detail) } : {}),
         ...(row.code_report ? { codeReport: parseCodeReport(row.code_report) } : {}),

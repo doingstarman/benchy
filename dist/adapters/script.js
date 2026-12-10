@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
-import { createTraceParser, createLineStreamer } from './protocol.js';
+import { StringDecoder } from 'node:string_decoder';
+import { agentDone, createTraceParser, createLineStreamer } from './protocol.js';
 // A grace window between SIGTERM and SIGKILL: a well-behaved agent flushes and
 // exits on the term; a wedged one (or a grandchild holding the stdout pipe) is
 // force-killed after this so a run can never hang.
@@ -21,7 +22,10 @@ function termTree(child) {
         }
     }
     else {
-        child.kill('SIGTERM');
+        try {
+            process.kill(-child.pid, 'SIGTERM');
+        }
+        catch { /* group exited */ }
     }
 }
 // Force the whole tree down: a grandchild would otherwise be orphaned and keep the
@@ -40,7 +44,10 @@ function killTree(child) {
         }
     }
     else {
-        child.kill('SIGKILL');
+        try {
+            process.kill(-child.pid, 'SIGKILL');
+        }
+        catch { /* group exited */ }
     }
 }
 // Runs a local program as a benchmark participant. The program streams its
@@ -59,7 +66,7 @@ export const scriptAdapter = {
         const args = parts.slice(1);
         const a = config.agent ?? {};
         const parser = createTraceParser({
-            model: config.model,
+            model: config.agent ? undefined : config.model,
             pricingOverrides: a.pricingOverrides,
             payloadCapBytes: a.payloadCapBytes,
         });
@@ -104,11 +111,11 @@ export const scriptAdapter = {
         const stopTimers = () => { if (killTimer)
             clearTimeout(killTimer); if (hardTimer)
             clearTimeout(hardTimer); };
-        const abort = (message) => {
+        const abort = (message, status) => {
             if (terminal)
                 return;
             terminal = true;
-            queue.push({ type: 'error', message, scope: 'agent' });
+            queue.push({ type: 'error', message, scope: 'agent', status });
             stopTimers();
             termTree(child);
             hardTimer = setTimeout(() => { killTree(child); finish(); }, KILL_GRACE_MS);
@@ -116,9 +123,9 @@ export const scriptAdapter = {
         };
         function enforceLimits() {
             if (a.maxSteps != null && steps > a.maxSteps)
-                abort(`step limit reached (${a.maxSteps})`);
+                abort(`step limit reached (${a.maxSteps})`, 'step_limit_exceeded');
             else if (a.maxCostUsd != null && costUsd > a.maxCostUsd)
-                abort(`cost limit reached ($${a.maxCostUsd})`);
+                abort(`cost limit reached ($${a.maxCostUsd})`, 'budget_exceeded');
         }
         try {
             child = spawn(cmd, args, {
@@ -127,27 +134,43 @@ export const scriptAdapter = {
                 stdio: ['pipe', 'pipe', 'pipe'],
                 shell: false,
                 windowsHide: true,
+                detached: process.platform !== 'win32',
             });
         }
         catch (e) {
-            yield { type: 'error', message: e instanceof Error ? e.message : String(e), scope: 'agent' };
+            yield { type: 'error', message: e instanceof Error ? e.message : String(e), scope: 'agent', status: 'infrastructure_error' };
             return;
         }
         // User stop: force-kill the child tree at once (graceful term alone doesn't
         // terminate a console child on Windows). 'close' then finishes the stream
         // normally — a stop is not a failure, so no error chunk.
-        config.signal?.addEventListener('abort', () => { try {
-            killTree(child);
-        }
-        catch { /* already gone */ } }, { once: true });
+        const stop = () => { killTree(child); finish(); };
+        config.signal?.addEventListener('abort', stop, { once: true });
+        if (config.signal?.aborted)
+            stop();
         let stderr = '';
+        let outputBytes = 0;
+        const decoder = new StringDecoder('utf8');
         const stdin = child.stdin;
-        child.stdout?.on('data', (d) => { emit(streamer.feed(d.toString())); });
-        child.stderr?.on('data', (d) => { stderr += d.toString(); });
+        function countOutput(data) {
+            outputBytes += data.byteLength;
+            if (outputBytes <= (a.maxOutputBytes ?? Infinity))
+                return true;
+            abort('agent output limit reached', 'infrastructure_error');
+            return false;
+        }
+        child.stdout?.on('data', (data) => {
+            if (!terminal && countOutput(data))
+                emit(streamer.feed(decoder.write(data)));
+        });
+        child.stderr?.on('data', (data) => {
+            if (!terminal && countOutput(data))
+                stderr += data.toString();
+        });
         stdin?.on('error', () => { });
         child.on('error', e => { if (!terminal) {
             terminal = true;
-            queue.push({ type: 'error', message: e.message, scope: 'agent' });
+            queue.push({ type: 'error', message: e.message, scope: 'agent', status: 'infrastructure_error' });
         } stopTimers(); finish(); });
         child.on('close', code => {
             stopTimers();
@@ -155,12 +178,12 @@ export const scriptAdapter = {
                 finish();
                 return;
             }
-            emit(streamer.flush());
+            emit([...streamer.feed(decoder.end()), ...streamer.flush()]);
             if (code !== 0) {
                 queue.push({ type: 'error', message: stderr.trim() || `agent exited with code ${code}`, scope: 'agent' });
             }
             else if (!sawDone) {
-                queue.push({ type: 'done', usage: { inputTokens: 0, outputTokens: 0 } });
+                queue.push(config.agent ? agentDone() : { type: 'done', usage: { inputTokens: 0, outputTokens: 0 } });
             }
             finish();
         });
@@ -169,7 +192,7 @@ export const scriptAdapter = {
                 if (terminal)
                     return;
                 terminal = true;
-                queue.push({ type: 'error', message: `agent timed out after ${a.timeoutMs}ms`, scope: 'agent' });
+                queue.push({ type: 'error', message: `agent timed out after ${a.timeoutMs}ms`, scope: 'agent', status: 'timeout' });
                 termTree(child);
                 hardTimer = setTimeout(() => { killTree(child); finish(); }, KILL_GRACE_MS);
                 wake();
@@ -196,7 +219,8 @@ export const scriptAdapter = {
         }
         finally {
             stopTimers();
-            if (child.exitCode == null && child.signalCode == null)
+            config.signal?.removeEventListener('abort', stop);
+            if (process.platform !== 'win32' || (child.exitCode == null && child.signalCode == null))
                 killTree(child);
         }
     },

@@ -13,11 +13,11 @@ export function insertTraceSteps(resultId, steps) {
     const now = Date.now();
     const gid = (id) => `${resultId}:${id}`;
     const stmt = db.prepare(`INSERT INTO trace_steps
-      (id, result_id, step_index, parent_id, kind, name, ms, input_tokens, output_tokens, cost, payload, payload_truncated, is_error, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      (id, result_id, step_index, parent_id, kind, name, ms, input_tokens, output_tokens, cost, payload, payload_truncated, is_error, created_at, cost_source, error_scope)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     db.transaction(() => {
         steps.forEach((s, i) => {
-            stmt.run(gid(s.id), resultId, i, s.parentId != null ? gid(s.parentId) : null, s.kind, s.name, s.ms, s.inputTokens, s.outputTokens, s.cost, s.payload, s.payloadTruncated ? 1 : 0, s.isError ? 1 : 0, now);
+            stmt.run(gid(s.id), resultId, i, s.parentId != null ? gid(s.parentId) : null, s.kind, s.name, s.ms, s.inputTokens, s.outputTokens, s.cost, s.payload, s.payloadTruncated ? 1 : 0, s.isError ? 1 : 0, now, s.costSource ?? null, s.errorScope ?? null);
         });
     })();
 }
@@ -25,7 +25,7 @@ export function insertTraceSteps(resultId, steps) {
 // depth from the parent chain (parents always precede children, so a single pass
 // suffices).
 export function readTrace(resultId) {
-    const rows = getDb().prepare(`SELECT id, parent_id, kind, name, ms, input_tokens, output_tokens, cost, payload, payload_truncated, is_error
+    const rows = getDb().prepare(`SELECT id, parent_id, kind, name, ms, input_tokens, output_tokens, cost, payload, payload_truncated, is_error, cost_source, error_scope
        FROM trace_steps WHERE result_id = ? ORDER BY step_index`).all(resultId);
     const depthById = new Map();
     return rows.map(r => {
@@ -41,6 +41,8 @@ export function readTrace(resultId) {
             inputTokens: r.input_tokens,
             outputTokens: r.output_tokens,
             cost: r.cost,
+            ...(r.cost_source ? { costSource: r.cost_source } : {}),
+            ...(r.error_scope ? { errorScope: r.error_scope } : {}),
             payload: r.payload,
             payloadTruncated: r.payload_truncated === 1,
             isError: r.is_error === 1,
@@ -48,20 +50,20 @@ export function readTrace(resultId) {
     });
 }
 export function traceAggregate(resultId) {
-    const rows = getDb().prepare('SELECT kind, cost, is_error FROM trace_steps WHERE result_id = ?').all(resultId);
-    if (rows.length === 0)
+    const db = getDb();
+    const rows = db.prepare('SELECT id, parent_id, kind, cost, is_error, error_scope FROM trace_steps WHERE result_id = ?').all(resultId);
+    const saved = db.prepare('SELECT execution FROM results WHERE id = ?').get(resultId);
+    if (rows.length === 0 && !saved?.execution)
         return null;
-    let toolCalls = 0, toolErrors = 0, cost = 0, sawCost = false;
-    for (const r of rows) {
-        if (r.kind === 'tool') {
-            toolCalls++;
-            if (r.is_error === 1)
-                toolErrors++;
-        }
-        if (r.cost != null) {
-            cost += r.cost;
-            sawCost = true;
-        }
+    const tools = new Map(rows.filter(row => row.kind === 'tool').map(row => [row.id, row.is_error === 1]));
+    for (const row of rows) {
+        if (row.error_scope !== 'tool')
+            continue;
+        tools.set(row.parent_id && tools.has(row.parent_id) ? row.parent_id : row.id, true);
     }
-    return { steps: rows.length, toolCalls, toolErrors, agentCost: sawCost ? cost : null };
+    const legacyCosts = rows.flatMap(row => row.cost == null ? [] : [row.cost]);
+    const agentCost = saved?.execution
+        ? JSON.parse(saved.execution).cost.usd
+        : legacyCosts.length ? legacyCosts.reduce((total, value) => total + value, 0) : null;
+    return { steps: rows.length, toolCalls: tools.size, toolErrors: [...tools.values()].filter(Boolean).length, agentCost };
 }

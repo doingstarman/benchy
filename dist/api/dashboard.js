@@ -4,7 +4,7 @@ import { resolvePricing, computeCost } from '../pricing.js';
 // A read-only overview of the whole install: totals, recent runs, a participant
 // leaderboard, and 14-day activity. Everything is derived at read time from runs /
 // results / trace_steps — no new storage. Cost mirrors the metrics resolver: model
-// results = tokens × pricing; agent/pipeline results = summed trace-step cost.
+// results = tokens × pricing; agent/pipeline results use persisted execution rollups when available.
 export async function registerDashboardRoutes(app) {
     app.get('/api/dashboard', async () => {
         const db = getDb();
@@ -21,9 +21,12 @@ export async function registerDashboardRoutes(app) {
               COALESCE(SUM(input_tokens),0) AS in_tok, COALESCE(SUM(output_tokens),0) AS out_tok,
               AVG(score) AS avg_score
        FROM results GROUP BY provider_id, model`).all();
-        const traceRows = db.prepare(`SELECT r.provider_id AS pid, r.model AS model, COALESCE(SUM(ts.cost),0) AS cost
-       FROM trace_steps ts JOIN results r ON r.id = ts.result_id
-       GROUP BY r.provider_id, r.model`).all();
+        const traceRows = db.prepare(`SELECT provider_id AS pid, model, SUM(
+         CASE WHEN execution IS NULL THEN (SELECT SUM(cost) FROM trace_steps WHERE result_id = results.id)
+              ELSE json_extract(execution, '$.cost.usd') END
+       ) AS cost
+       FROM results WHERE provider_id IN ('agent', 'pipeline')
+       GROUP BY provider_id, model`).all();
         const traceCost = new Map(traceRows.map(x => [`${x.pid}:${x.model}`, x.cost]));
         const nameById = new Map(db.prepare('SELECT id, name FROM targets').all().map(t => [t.id, t.name]));
         let totalCostUsd = 0;

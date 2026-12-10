@@ -1,0 +1,42 @@
+export function sumKnown(values) {
+    let total = null;
+    for (const value of values) {
+        if (value != null)
+            total = (total ?? 0) + value;
+    }
+    return total;
+}
+export function aggregateAgentTelemetry(steps, done) {
+    // A parent's roll-up is superseded by descendants that report underlying work.
+    const parents = new Map(steps.map(step => [step.id, step.parentId]));
+    const summaries = new Set();
+    for (const step of steps) {
+        if (step.kind !== 'model' && step.cost == null)
+            continue;
+        for (let parent = step.parentId; parent != null; parent = parents.get(parent) ?? null) {
+            summaries.add(parent);
+        }
+    }
+    const leaves = steps.filter(step => !summaries.has(step.id));
+    const models = leaves.filter(step => step.kind === 'model');
+    const charges = leaves.filter(step => step.kind === 'model' || step.cost != null);
+    const usage = {
+        inputTokens: sumKnown(models.map(step => step.inputTokens)),
+        outputTokens: sumKnown(models.map(step => step.outputTokens)),
+        reasoningTokens: sumKnown(models.map(step => step.reasoningTokens)),
+    };
+    for (const key of ['inputTokens', 'outputTokens', 'reasoningTokens']) {
+        const final = done?.usage[key];
+        if (final !== undefined && !done?.missingUsage?.includes(key))
+            usage[key] = final;
+    }
+    const modelTotalsMatch = ['inputTokens', 'outputTokens'].every(key => {
+        return usage[key] === sumKnown(models.map(step => step[key]));
+    });
+    const cost = {
+        usd: sumKnown(charges.map(step => step.cost)),
+        complete: models.length > 0 && charges.every(step => step.cost != null) && modelTotalsMatch,
+        sources: [...new Set(charges.flatMap(step => step.costSource ?? []))],
+    };
+    return { usage, cost };
+}

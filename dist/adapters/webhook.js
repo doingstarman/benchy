@@ -1,5 +1,6 @@
 import { humanizeNetworkError, describeHttpError } from '../errors.js';
-import { isNdjson, streamNdjson } from './protocol.js';
+import { limitAgentResponse, setAgentAuth } from './agent-http.js';
+import { agentDone, isNdjson, streamNdjson } from './protocol.js';
 export const webhookAdapter = {
     async *stream(messages, config) {
         const url = config.baseUrl;
@@ -8,12 +9,12 @@ export const webhookAdapter = {
             return;
         }
         const headers = { 'Content-Type': 'application/json' };
-        if (config.apiKey)
-            headers['X-Webhook-Secret'] = config.apiKey;
+        setAgentAuth(headers, config, 'X-Webhook-Secret');
         let response;
         try {
             response = await fetch(url, {
                 method: 'POST',
+                ...(config.agent ? { redirect: 'error' } : {}),
                 signal: config.signal,
                 headers,
                 body: JSON.stringify({ model: config.model, messages, timestamp: Date.now() }),
@@ -23,8 +24,11 @@ export const webhookAdapter = {
             yield { type: 'error', message: humanizeNetworkError(err, url) };
             return;
         }
+        response = limitAgentResponse(response, config);
         if (!response.ok) {
-            const text = await response.text().catch(() => response.statusText);
+            const text = config.agent ? response.statusText : await response.text().catch(() => response.statusText);
+            if (config.agent)
+                void response.body?.cancel().catch(() => { });
             yield { type: 'error', message: `Webhook: ${describeHttpError(response.status, text)}` };
             return;
         }
@@ -33,7 +37,7 @@ export const webhookAdapter = {
         // returns one-shot JSON/text, handled below.
         if (isNdjson(contentType) && response.body) {
             yield* streamNdjson(response.body, {
-                model: config.model,
+                model: config.agent ? undefined : config.model,
                 pricingOverrides: config.agent?.pricingOverrides,
                 payloadCapBytes: config.agent?.payloadCapBytes,
             });
@@ -49,6 +53,6 @@ export const webhookAdapter = {
         }
         if (text)
             yield { type: 'token', text };
-        yield { type: 'done', usage: { inputTokens: 0, outputTokens: 0 } };
+        yield config.agent ? agentDone() : { type: 'done', usage: { inputTokens: 0, outputTokens: 0 } };
     },
 };

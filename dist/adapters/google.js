@@ -39,7 +39,7 @@ export const googleAdapter = {
                 history,
                 ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
             });
-            const result = await chat.sendMessageStream(toGeminiParts(lastMessage));
+            const result = await chat.sendMessageStream(toGeminiParts(lastMessage), config.signal ? { signal: config.signal } : undefined);
             let inputTokens = 0;
             let outputTokens = 0;
             for await (const chunk of result.stream) {
