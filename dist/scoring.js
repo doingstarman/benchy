@@ -32,7 +32,7 @@ export function parseModelOutput(text) {
             continue;
         const slice = balancedObject(text, i);
         if (!slice)
-            break;
+            continue;
         try {
             const parsed = JSON.parse(slice);
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
