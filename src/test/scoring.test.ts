@@ -93,12 +93,14 @@ describe('parseModelOutput', () => {
     expect(parseModelOutput('no json here')).toBeNull()
   })
 
-  it('skips a stray non-JSON brace group and finds the real object after it', () => {
+  it('skips unmatched or non-JSON braces and finds the real object after it', () => {
     // The old "first { … last }" slice spanned both groups and failed to parse,
     // scoring a correct answer as 0. The balanced scan must skip {id: 5}.
     expect(parseModelOutput('The record {id: 5} maps to {"amount":"100"}')).toEqual({ amount: '100' })
     // A brace inside a JSON string must not end the object early.
     expect(parseModelOutput('{"note":"a } brace","v":2}')).toEqual({ note: 'a } brace', v: 2 })
+    // A stray unmatched '{' must not stop the scan before the real object.
+    expect(parseModelOutput('The ledger opens { but {"amount":"100"} closes')).toEqual({ amount: '100' })
   })
 })
 

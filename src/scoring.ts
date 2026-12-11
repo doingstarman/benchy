@@ -26,7 +26,7 @@ export function parseModelOutput(text: string): Record<string, unknown> | null {
   for (let i = 0; i < text.length; i++) {
     if (text[i] !== '{') continue
     const slice = balancedObject(text, i)
-    if (!slice) break
+    if (!slice) continue
     try {
       const parsed = JSON.parse(slice) as unknown
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
